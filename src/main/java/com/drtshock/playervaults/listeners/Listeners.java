@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 public class Listeners implements Listener {
@@ -80,7 +81,16 @@ public class Listeners implements Listener {
             PlayerVaults.debug(inventory.getType() + " " + inventory.getClass().getSimpleName());
             if (inventory.getViewers().size() <= 1) {
                 PlayerVaults.debug("Saving!");
-                vaultManager.saveVault(inv, info.getVaultName(), info.getNumber());
+                try {
+                    if (!vaultManager.saveVault(inv, info.getVaultName(), info.getNumber())) {
+                        plugin.getTL().vaultSaveFailed().title().send(player);
+                    }
+                } catch (IllegalStateException e) {
+                    // Some item can't be serialized. The inventory stays in memory, and is what opens next time.
+                    plugin.getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName() + ". It is only in memory until the server stops.", e);
+                    plugin.getTL().vaultSaveFailed().title().send(player);
+                    return;
+                }
                 plugin.getOpenInventories().remove(info.toString());
             } else {
                 if (badDay) {

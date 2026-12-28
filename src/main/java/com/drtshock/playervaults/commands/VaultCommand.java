@@ -23,6 +23,7 @@ import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultOperations;
 import com.drtshock.playervaults.vaultmanagement.VaultViewInfo;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
@@ -47,6 +48,10 @@ public class VaultCommand implements CommandExecutor {
             return true;
         }
 
+        if (VaultOperations.denyIfUnavailable(sender)) {
+            return true;
+        }
+
         if (sender instanceof Player player) {
             if (PlayerVaults.getInstance().getInVault().containsKey(player.getUniqueId().toString())) {
                 // don't let them open another vault.
@@ -67,7 +72,13 @@ public class VaultCommand implements CommandExecutor {
 
                     if ("list".equals(args[1])) {
                         String target = getTarget(args[0]);
-                        Set<Integer> numbers = new TreeSet<>(VaultManager.getInstance().getVaultNumbers(target));
+                        Set<Integer> numbers;
+                        try {
+                            numbers = new TreeSet<>(VaultManager.getInstance().getVaultNumbers(target));
+                        } catch (StorageException e) {
+                            VaultOperations.reportUnreadable(sender, "the vaults of " + args[0], e);
+                            break;
+                        }
                         if (numbers.isEmpty()) {
                             this.plugin.getTL().vaultDoesNotExist().title().send(sender);
                         } else {
@@ -91,10 +102,14 @@ public class VaultCommand implements CommandExecutor {
 
                     String target = getTarget(args[0]);
 
-                    if (VaultOperations.openOtherVault(player, target, args[1])) {
-                        PlayerVaults.getInstance().getInVault().put(player.getUniqueId().toString(), new VaultViewInfo(target, number));
-                    } else {
-                        this.plugin.getTL().noOwnerFound().title().with("player", args[0]).send(sender);
+                    try {
+                        if (VaultOperations.tryOpenOtherVault(player, target, args[1], true)) {
+                            PlayerVaults.getInstance().getInVault().put(player.getUniqueId().toString(), new VaultViewInfo(target, number));
+                        } else {
+                            this.plugin.getTL().noOwnerFound().title().with("player", args[0]).send(sender);
+                        }
+                    } catch (StorageException e) {
+                        VaultOperations.reportUnreadable(sender, "vault " + number + " of " + args[0], e);
                     }
                     break;
                 default:

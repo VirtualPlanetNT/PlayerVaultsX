@@ -248,6 +248,9 @@ public class Translation {
         private TL convertComplete = TL.of("<white>Converted <green><count></green> players to PlayerVaults.");
         private TL convertBackground = TL.of("<white>Conversion has been forked to the background. See console for updates.");
         private TL locked = TL.of("<red>Vaults are currently locked while conversion occurs. Please try again in a moment!");
+        private TL vaultsUnavailable = TL.of("<red>This vault can't be used right now. Nothing has been lost. Please tell an admin.");
+        private TL vaultSaveFailed = TL.of("<red>This vault could not be saved yet. Its contents are safe and will be saved as soon as possible.");
+        private TL vaultDeleteFailed = TL.of("<red>The vault could not be deleted. It is still there.");
         private TL help = TL.of("<red>Usage: <white>/pv [1-<max>]");
         private TL noVaultsAvailable = TL.of("<red>You don't have access to any vaults.");
         private TL blockedItem = TL.of("<gold><item></gold> <red>is blocked from vaults.");
@@ -372,6 +375,18 @@ public class Translation {
 
     public @NonNull TL locked() {
         return this.translations.locked;
+    }
+
+    public @NonNull TL vaultsUnavailable() {
+        return this.translations.vaultsUnavailable;
+    }
+
+    public @NonNull TL vaultSaveFailed() {
+        return this.translations.vaultSaveFailed;
+    }
+
+    public @NonNull TL vaultDeleteFailed() {
+        return this.translations.vaultDeleteFailed;
     }
 
     public @NonNull TL help() {

@@ -19,7 +19,10 @@
 package com.drtshock.playervaults.tasks;
 
 import com.drtshock.playervaults.PlayerVaults;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import com.drtshock.playervaults.vaultmanagement.storage.VaultStorage;
+
+import java.util.logging.Level;
 
 public class Cleanup implements Runnable {
 
@@ -35,7 +38,13 @@ public class Cleanup implements Runnable {
         if (storage == null) {
             return;
         }
-        int removed = storage.purge(this.diff);
+        int removed;
+        try {
+            removed = storage.purge(this.diff);
+        } catch (StorageException e) {
+            PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Could not clean up old vaults.", e);
+            return;
+        }
         if (removed > 0) {
             PlayerVaults.getInstance().getLogger().info("Cleanup removed " + removed + " vault(s) untouched for too long.");
         }

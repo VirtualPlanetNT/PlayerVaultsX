@@ -18,6 +18,7 @@
 
 package com.drtshock.playervaults.vaultmanagement.storage;
 
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -26,40 +27,56 @@ import java.util.Set;
  * so swapping flatfile/H2/MariaDB never affects item compatibility across MC versions.
  * <p>
  * Keys are {@code (holder, number)} where holder is usually a player UUID string.
+ * <p>
+ * Every operation either does its job or throws {@link StorageException}; a failure is never reported as
+ * an empty result.
  */
 public interface VaultStorage {
 
     /** @return the serialized vault data, or {@code null} if that vault does not exist. */
-    String loadVault(String holder, int number);
+    String loadVault(String holder, int number) throws StorageException;
 
-    /** Create or overwrite a vault's serialized data. */
-    void saveVault(String holder, int number, String data);
+    /** Create or overwrite a vault's serialized data. Returning normally means that it is stored. */
+    void saveVault(String holder, int number, String data) throws StorageException;
 
-    boolean exists(String holder, int number);
+    boolean exists(String holder, int number) throws StorageException;
 
     /** @return the set of vault numbers a holder owns (may be empty). */
-    Set<Integer> listVaults(String holder);
+    Set<Integer> listVaults(String holder) throws StorageException;
 
-    void deleteVault(String holder, int number);
+    void deleteVault(String holder, int number) throws StorageException;
 
-    void deleteAll(String holder);
+    void deleteAll(String holder) throws StorageException;
 
     /**
      * Delete vaults whose last modification is older than {@code maxAgeMillis} ago.
      *
      * @return the number of vaults/files removed.
      */
-    int purge(long maxAgeMillis);
+    int purge(long maxAgeMillis) throws StorageException;
 
     /** @return true if this store holds no vaults at all (used to drive one-time migration). */
-    boolean isEmpty();
+    boolean isEmpty() throws StorageException;
 
     /** Optional hint that a holder is about to be used (e.g. on join). */
-    default void preload(String holder) {
+    default void preload(String holder) throws StorageException {
     }
 
     /** Optional hint that a holder is no longer needed (e.g. on quit). */
     default void unload(String holder) {
+    }
+
+    /** @return false if the storage never started, in which case every operation throws. */
+    default boolean isAvailable() {
+        return true;
+    }
+
+    /**
+     * Vaults that right now exist only in memory because a failed write damaged what was stored,
+     * by holder and number. Not just the vault being written: a backend may keep several together.
+     */
+    default Map<String, Map<Integer, String>> unwritten() {
+        return Map.of();
     }
 
     /** Release any resources (connection pools, etc.). */

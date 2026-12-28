@@ -22,12 +22,15 @@ import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultOperations;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+
+import java.util.logging.Level;
 
 public class DeleteCommand implements CommandExecutor {
     private final PlayerVaults plugin;
@@ -40,6 +43,9 @@ public class DeleteCommand implements CommandExecutor {
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (VaultOperations.isLocked()) {
             this.plugin.getTL().locked().title().send(sender);
+            return true;
+        }
+        if (VaultOperations.denyIfUnavailable(sender)) {
             return true;
         }
         switch (args.length) {
@@ -64,9 +70,14 @@ public class DeleteCommand implements CommandExecutor {
                 // TODO: fix the stupid message inconsistencies where sometimes this class sends, sometimes vaultops does.
                 if (args[1].equalsIgnoreCase("all")) {
                     if (sender.hasPermission(Permission.DELETE_ALL)) {
-                        VaultManager.getInstance().deleteAllVaults(target);
-                        this.plugin.getTL().deleteOtherVaultAll().title().with("player", target).send(sender);
-                        PlayerVaults.getInstance().getLogger().info(String.format("%s deleted ALL vaults belonging to %s", sender.getName(), target));
+                        try {
+                            VaultManager.getInstance().deleteAllVaults(target);
+                            this.plugin.getTL().deleteOtherVaultAll().title().with("player", target).send(sender);
+                            PlayerVaults.getInstance().getLogger().info(String.format("%s deleted ALL vaults belonging to %s", sender.getName(), target));
+                        } catch (StorageException e) {
+                            PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Could not delete the vaults of " + target + ". They are still there.", e);
+                            this.plugin.getTL().vaultDeleteFailed().title().send(sender);
+                        }
                     } else {
                         this.plugin.getTL().noPerms().title().send(sender);
                     }

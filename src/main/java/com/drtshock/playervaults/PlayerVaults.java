@@ -38,6 +38,7 @@ import com.drtshock.playervaults.util.EnchantmentCompat;
 import com.drtshock.playervaults.util.InventoryViewCompat;
 import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.EconomyOperations;
+import com.drtshock.playervaults.vaultmanagement.VaultHolder;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultViewInfo;
 import com.drtshock.playervaults.vaultmanagement.storage.Storages;
@@ -116,6 +117,7 @@ public class PlayerVaults extends JavaPlugin {
     private File backupsFolder;
     private File vaultData;
     private VaultStorage storage;
+    private VaultManager vaultManager;
     private String _versionString;
     private int maxVaultAmountPermTest;
     private Metrics metrics;
@@ -160,9 +162,12 @@ public class PlayerVaults extends JavaPlugin {
         time = System.currentTimeMillis();
         vaultData = new File(this.getDataFolder(), "Vaults");
         migrateLegacyVaultFolder();
+        this.backupsEnabled = this.getConf().getStorage().getFlatFile().isBackups(); // the storage reads it when created
         this.storage = Storages.create(this);
-        getLogger().info("Using '" + this.storage.name() + "' storage backend.");
-        new VaultManager(this);
+        if (this.storage.isAvailable()) {
+            getLogger().info("Using '" + this.storage.name() + "' storage backend.");
+        }
+        this.vaultManager = new VaultManager(this);
         debug("conversion", time);
         time = System.currentTimeMillis();
         debug("uuidvaultmanager", time);
@@ -172,7 +177,6 @@ public class PlayerVaults extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new SignListener(this), this);
         debug("registering listeners", time);
         time = System.currentTimeMillis();
-        this.backupsEnabled = this.getConf().getStorage().getFlatFile().isBackups();
         this.maxVaultAmountPermTest = this.getConf().getMaxVaultAmountPermTest();
         loadSigns();
         debug("loaded signs", time);
@@ -202,6 +206,10 @@ public class PlayerVaults extends JavaPlugin {
                 }
             }
         }.runTaskTimer(this, 20, 20);
+
+        if (this.storage.isAvailable()) {
+            getServer().getScheduler().runTaskTimerAsynchronously(this, this.vaultManager::retryPendingSaves, 100, 200);
+        }
 
         this.metrics = new Metrics(this, 6905);
         Plugin vault = getServer().getPluginManager().getPlugin("Vault");
@@ -365,29 +373,52 @@ public class PlayerVaults extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (this.inVault.containsKey(player.getUniqueId().toString())) {
-                Inventory inventory = InventoryViewCompat.getTopInventory(player.getOpenInventory());
-                if (inventory.getViewers().size() == 1) {
-                    VaultViewInfo info = this.inVault.get(player.getUniqueId().toString());
-                    VaultManager.getInstance().saveVault(inventory, player.getUniqueId().toString(), info.getNumber());
-                    this.openInventories.remove(info.toString());
-                    // try this to make sure that they can't make further edits if the process hangs.
-                    player.closeInventory();
-                }
+        try {
+            if (this.vaultManager != null) {
+                this.vaultManager.prepareToClose();
+                saveOpenVaults();
+                this.vaultManager.close();
+            }
 
-                this.inVault.remove(player.getUniqueId().toString());
-                debug("Closing vault for " + player.getName());
-                player.closeInventory();
+            if (getConf().getPurge().isEnabled()) {
+                saveSignsFile();
+            }
+        } finally {
+            if (this.storage != null) {
+                this.storage.close();
             }
         }
+    }
 
-        if (getConf().getPurge().isEnabled()) {
-            saveSignsFile();
-        }
-
-        if (this.storage != null) {
-            this.storage.close();
+    /** Saves each open vault once, to its owner, no matter who is looking at it or how many they are. */
+    private void saveOpenVaults() {
+        Set<String> done = new HashSet<>();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            VaultViewInfo info = this.inVault.remove(player.getUniqueId().toString());
+            if (info == null) {
+                continue;
+            }
+            if (done.add(info.toString())) {
+                Inventory inventory = InventoryViewCompat.getTopInventory(player.getOpenInventory());
+                if (inventory == null || !(inventory.getHolder() instanceof VaultHolder)) {
+                    inventory = this.openInventories.get(info.toString());
+                }
+                if (inventory == null) {
+                    getLogger().severe("Could not find the open inventory of vault " + info.getNumber() + " of " + info.getVaultName());
+                } else {
+                    try {
+                        if (!this.vaultManager.saveVault(inventory, info.getVaultName(), info.getNumber())) {
+                            getTL().vaultSaveFailed().title().send(player);
+                        }
+                    } catch (IllegalStateException e) {
+                        getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName(), e);
+                    }
+                }
+                this.openInventories.remove(info.toString());
+            }
+            debug("Closing vault for " + player.getName());
+            // Right after saving, so that they can't make further edits if the process hangs.
+            player.closeInventory();
         }
     }
 

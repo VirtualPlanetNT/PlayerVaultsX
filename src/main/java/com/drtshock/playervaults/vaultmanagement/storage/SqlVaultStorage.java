@@ -55,7 +55,7 @@ public class SqlVaultStorage implements VaultStorage {
     }
 
     @Override
-    public String loadVault(String holder, int number) {
+    public String loadVault(String holder, int number) throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("SELECT data FROM " + this.table + " WHERE holder = ? AND vault_number = ?")) {
             ps.setString(1, holder);
@@ -64,27 +64,65 @@ public class SqlVaultStorage implements VaultStorage {
                 return rs.next() ? rs.getString(1) : null;
             }
         } catch (SQLException e) {
-            fail("load vault " + number + " for " + holder, e);
-            return null;
+            throw failure("load vault " + number + " for " + holder, e);
         }
     }
 
     @Override
-    public void saveVault(String holder, int number, String data) {
+    public void saveVault(String holder, int number, String data) throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(this.dialect.upsert(this.table))) {
-            ps.setString(1, holder);
-            ps.setInt(2, number);
-            ps.setString(3, data);
-            ps.setLong(4, System.currentTimeMillis());
-            ps.executeUpdate();
+            upsert(ps, holder, number, data);
         } catch (SQLException e) {
-            fail("save vault " + number + " for " + holder, e);
+            throw failure("save vault " + number + " for " + holder, e);
+        }
+    }
+
+    private static void upsert(PreparedStatement ps, String holder, int number, String data) throws SQLException {
+        ps.setString(1, holder);
+        ps.setInt(2, number);
+        ps.setString(3, data);
+        ps.setLong(4, System.currentTimeMillis());
+        ps.executeUpdate();
+    }
+
+    /** Receives each vault of an import. */
+    interface VaultWriter {
+        void write(String holder, int number, String data) throws StorageException;
+    }
+
+    interface VaultImport {
+        void run(VaultWriter out) throws StorageException;
+    }
+
+    /** Runs an import in a single transaction: if any vault can't be read or stored, none of them is. */
+    void importAll(VaultImport source) throws StorageException {
+        try (Connection connection = this.dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement ps = connection.prepareStatement(this.dialect.upsert(this.table))) {
+                source.run((holder, number, data) -> {
+                    try {
+                        upsert(ps, holder, number, data);
+                    } catch (SQLException e) {
+                        throw failure("import vault " + number + " for " + holder, e);
+                    }
+                });
+                connection.commit();
+            } catch (SQLException | StorageException | RuntimeException e) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollback) {
+                    e.addSuppressed(rollback);
+                }
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw failure("import vaults", e);
         }
     }
 
     @Override
-    public boolean exists(String holder, int number) {
+    public boolean exists(String holder, int number) throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("SELECT 1 FROM " + this.table + " WHERE holder = ? AND vault_number = ?")) {
             ps.setString(1, holder);
@@ -93,13 +131,12 @@ public class SqlVaultStorage implements VaultStorage {
                 return rs.next();
             }
         } catch (SQLException e) {
-            fail("check vault " + number + " for " + holder, e);
-            return false;
+            throw failure("check vault " + number + " for " + holder, e);
         }
     }
 
     @Override
-    public Set<Integer> listVaults(String holder) {
+    public Set<Integer> listVaults(String holder) throws StorageException {
         Set<Integer> out = new HashSet<>();
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("SELECT vault_number FROM " + this.table + " WHERE holder = ?")) {
@@ -110,56 +147,54 @@ public class SqlVaultStorage implements VaultStorage {
                 }
             }
         } catch (SQLException e) {
-            fail("list vaults for " + holder, e);
+            throw failure("list vaults for " + holder, e);
         }
         return out;
     }
 
     @Override
-    public void deleteVault(String holder, int number) {
+    public void deleteVault(String holder, int number) throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("DELETE FROM " + this.table + " WHERE holder = ? AND vault_number = ?")) {
             ps.setString(1, holder);
             ps.setInt(2, number);
             ps.executeUpdate();
         } catch (SQLException e) {
-            fail("delete vault " + number + " for " + holder, e);
+            throw failure("delete vault " + number + " for " + holder, e);
         }
     }
 
     @Override
-    public void deleteAll(String holder) {
+    public void deleteAll(String holder) throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("DELETE FROM " + this.table + " WHERE holder = ?")) {
             ps.setString(1, holder);
             ps.executeUpdate();
         } catch (SQLException e) {
-            fail("delete all vaults for " + holder, e);
+            throw failure("delete all vaults for " + holder, e);
         }
     }
 
     @Override
-    public int purge(long maxAgeMillis) {
+    public int purge(long maxAgeMillis) throws StorageException {
         long threshold = System.currentTimeMillis() - maxAgeMillis;
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("DELETE FROM " + this.table + " WHERE updated_at < ?")) {
             ps.setLong(1, threshold);
             return ps.executeUpdate();
         } catch (SQLException e) {
-            fail("purge old vaults", e);
-            return 0;
+            throw failure("purge old vaults", e);
         }
     }
 
     @Override
-    public boolean isEmpty() {
+    public boolean isEmpty() throws StorageException {
         try (Connection connection = this.dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement("SELECT COUNT(*) FROM " + this.table);
              ResultSet rs = ps.executeQuery()) {
             return !rs.next() || rs.getLong(1) == 0L;
         } catch (SQLException e) {
-            fail("check if storage is empty", e);
-            return false;
+            throw failure("check if storage is empty", e);
         }
     }
 
@@ -179,7 +214,7 @@ public class SqlVaultStorage implements VaultStorage {
         return this.name;
     }
 
-    private void fail(String action, SQLException e) {
-        this.logger.log(Level.SEVERE, "[" + this.name + "] Failed to " + action, e);
+    private StorageException failure(String action, SQLException e) {
+        return new StorageException("[" + this.name + "] Failed to " + action, e);
     }
 }

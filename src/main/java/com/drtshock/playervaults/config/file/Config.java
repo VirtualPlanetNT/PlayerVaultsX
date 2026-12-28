@@ -105,7 +105,8 @@ public class Config {
                  flatfile - one YAML file per player (no setup, the default).
                  h2       - embedded SQL database in the plugin folder (no setup, single server).
                  mariadb  - external MariaDB/MySQL server (configure below).
-                Switching to h2/mariadb auto-imports existing flatfile vaults once (flatfile is kept as a backup).""")
+                Switching to h2/mariadb auto-imports existing flatfile vaults once (flatfile is kept as a backup).
+                If the chosen storage can't be started, vaults are blocked until it is fixed; no other one is used instead.""")
         private String storageType = "flatfile";
 
         private FlatFile flatFile = new FlatFile();

@@ -20,6 +20,7 @@ package com.drtshock.playervaults.vaultmanagement;
 
 import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.util.Permission;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
@@ -64,8 +65,9 @@ public class EconomyOperations {
      * @param player The player to pay.
      * @param number The vault number to open.
      * @return The transaction success.
+     * @throws StorageException if it can't be known whether the vault exists. Nothing has been charged.
      */
-    public static boolean payToOpen(Player player, int number) {
+    public static boolean payToOpen(Player player, int number) throws StorageException {
         if (!PlayerVaults.getInstance().isEconomyEnabled() || player.hasPermission(Permission.FREE)) {
             return true;
         }
@@ -114,8 +116,9 @@ public class EconomyOperations {
      * @param player The player to receive the money.
      * @param number The vault number to delete.
      * @return The transaction success.
+     * @throws StorageException if it can't be known whether the vault exists. Nothing has been refunded.
      */
-    public static boolean refundOnDelete(Player player, int number) {
+    public static boolean refundOnDelete(Player player, int number) throws StorageException {
         if (!PlayerVaults.getInstance().isEconomyEnabled() || PlayerVaults.getInstance().getConf().getEconomy().getRefundOnDelete() == 0 || player.hasPermission(Permission.FREE)) {
             return true;
         }

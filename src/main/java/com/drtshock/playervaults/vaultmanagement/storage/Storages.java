@@ -28,7 +28,11 @@ import org.mariadb.jdbc.MariaDbDataSource;
 
 import javax.sql.DataSource;
 import java.io.File;
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -41,6 +45,10 @@ public final class Storages {
     private Storages() {
     }
 
+    /**
+     * Never replaces a storage that fails to start with another one: that would bring back whatever old
+     * vaults are left in the other one. It returns an {@link UnavailableStorage} instead.
+     */
     public static VaultStorage create(PlayerVaults plugin) {
         Config.Storage cfg = plugin.getConf().getStorage();
         String type = cfg.getStorageType() == null ? "flatfile" : cfg.getStorageType().trim().toLowerCase(Locale.ROOT);
@@ -55,12 +63,17 @@ public final class Storages {
                 case "flatfile":
                     return flatfile(plugin);
                 default:
-                    log.warning("Unknown storage type '" + type + "', falling back to flatfile.");
-                    return flatfile(plugin);
+                    throw new StorageException("Unknown storageType '" + type + "'. Use flatfile, h2 or mariadb");
             }
         } catch (Throwable t) {
-            log.log(Level.SEVERE, "Failed to initialise '" + type + "' storage, falling back to flatfile.", t);
-            return flatfile(plugin);
+            log.log(Level.SEVERE, "The '" + type + "' storage could not be started:", t);
+            log.severe("==================================================================");
+            log.severe("ALL VAULTS ARE BLOCKED: the '" + type + "' storage could not be started.");
+            log.severe("Nobody can open, save or delete vaults. Nothing has been lost, and no");
+            log.severe("other storage is being used instead. Fix the error logged above and");
+            log.severe("restart the server.");
+            log.severe("==================================================================");
+            return new UnavailableStorage(type);
         }
     }
 
@@ -70,19 +83,27 @@ public final class Storages {
         return new FlatFileStorage(plugin.getVaultData(), backupsFolder, backups, plugin.getLogger());
     }
 
-    private static VaultStorage h2(PlayerVaults plugin, Config.Storage cfg, Logger log) throws SQLException {
+    private static VaultStorage h2(PlayerVaults plugin, Config.Storage cfg, Logger log) throws Exception {
         File dbFile = new File(plugin.getDataFolder(), cfg.getH2().getFile());
         JdbcDataSource h2 = new JdbcDataSource();
-        h2.setURL("jdbc:h2:" + dbFile.getAbsolutePath() + ";DB_CLOSE_DELAY=-1");
+        // Canonical because on Windows the 'Vaults' folder makes H2 create 'Vaults.mv.db'. With any other
+        // spelling, connections opened after that look like a different (and locked) database.
+        h2.setURL("jdbc:h2:" + dbFile.getCanonicalPath() + ";DB_CLOSE_DELAY=-1");
         h2.setUser("sa");
         h2.setPassword("");
         HikariDataSource ds = pool(h2, "PlayerVaultsX-H2", 10);
-        SqlVaultStorage storage = new SqlVaultStorage(ds, ds::close, Dialect.H2, "vaults", "h2", log);
-        migrateFromFlatfile(plugin, storage, log);
-        return storage;
+        // DB_CLOSE_DELAY=-1 keeps the database (and its file lock) open until the JVM exits, so after a
+        // /reload the new plugin instance couldn't open it. Hence the explicit SHUTDOWN.
+        AutoCloseable closer = () -> {
+            ds.close(); // first, or the pool could replace the lost connection and open the database again
+            try (Connection connection = h2.getConnection(); Statement statement = connection.createStatement()) {
+                statement.execute("SHUTDOWN");
+            }
+        };
+        return start(plugin, ds, closer, Dialect.H2, "vaults", "h2", log);
     }
 
-    private static VaultStorage mariadb(PlayerVaults plugin, Config.Storage cfg, Logger log) throws SQLException {
+    private static VaultStorage mariadb(PlayerVaults plugin, Config.Storage cfg, Logger log) throws Exception {
         Config.Storage.MariaDB m = cfg.getMariaDB();
         StringBuilder url = new StringBuilder("jdbc:mariadb://")
                 .append(m.getHost()).append(':').append(m.getPort()).append('/').append(m.getDatabase());
@@ -100,9 +121,23 @@ public final class Storages {
 
         HikariDataSource ds = pool(mariadb, "PlayerVaultsX-MariaDB", m.getPoolSize());
         String table = (m.getTablePrefix() == null ? "" : m.getTablePrefix()) + "vaults";
-        SqlVaultStorage storage = new SqlVaultStorage(ds, ds::close, Dialect.MARIADB, table, "mariadb", log);
-        migrateFromFlatfile(plugin, storage, log);
-        return storage;
+        return start(plugin, ds, ds::close, Dialect.MARIADB, table, "mariadb", log);
+    }
+
+    private static VaultStorage start(PlayerVaults plugin, DataSource ds, AutoCloseable closer, Dialect dialect, String table, String name, Logger log) throws SQLException, StorageException {
+        try {
+            SqlVaultStorage storage = new SqlVaultStorage(ds, closer, dialect, table, name, log);
+            migrateFromFlatfile(plugin, storage, log);
+            return storage;
+        } catch (Throwable t) {
+            // Nobody will close it later: don't leave the pool, or the H2 file lock, behind.
+            try {
+                closer.close();
+            } catch (Exception e) {
+                t.addSuppressed(e);
+            }
+            throw t;
+        }
     }
 
     /** Wraps a driver's lazy {@link DataSource} in a HikariCP pool with sane production defaults. */
@@ -118,42 +153,49 @@ public final class Storages {
         return new HikariDataSource(hc);
     }
 
-    /** Non-destructive one-time import of existing flatfile ({@code Vaults/}) files into an empty SQL store. */
-    private static void migrateFromFlatfile(PlayerVaults plugin, VaultStorage sql, Logger log) {
+    /**
+     * Non-destructive one-time import of existing flatfile ({@code Vaults/}) files into an empty SQL store.
+     * If anything can't be read or stored nothing is imported and the storage doesn't start: once the table
+     * has a single vault the import never runs again, so what was left out would be missing for good.
+     */
+    private static void migrateFromFlatfile(PlayerVaults plugin, SqlVaultStorage sql, Logger log) throws StorageException {
         File dir = plugin.getVaultData();
         File[] files = dir == null ? null : dir.listFiles((d, n) -> n.endsWith(".yml"));
         if (files == null || files.length == 0 || !sql.isEmpty()) {
             return;
         }
         log.info("Importing existing flatfile vaults into " + sql.name() + " storage (one-time)...");
-        int players = 0;
-        int vaults = 0;
-        for (File file : files) {
-            String fileName = file.getName();
-            String holder = fileName.substring(0, fileName.length() - ".yml".length());
-            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
-            boolean imported = false;
-            for (String key : yaml.getKeys(false)) {
-                if (!key.startsWith("vault")) {
-                    continue;
-                }
-                int number;
+        int[] imported = new int[2]; // vaults, players
+        sql.importAll(out -> {
+            List<String> unreadable = new ArrayList<>();
+            for (File file : files) {
+                String fileName = file.getName();
+                String holder = fileName.substring(0, fileName.length() - ".yml".length());
+                YamlConfiguration yaml;
                 try {
-                    number = Integer.parseInt(key.substring(5));
-                } catch (NumberFormatException e) {
+                    yaml = FlatFileStorage.readFile(file);
+                } catch (StorageException e) {
+                    log.log(Level.SEVERE, "Can't import " + fileName, e);
+                    unreadable.add(fileName);
                     continue;
                 }
-                String data = yaml.getString(key);
-                if (data != null && !data.isEmpty()) {
-                    sql.saveVault(holder, number, data);
-                    vaults++;
-                    imported = true;
+                int before = imported[0];
+                for (int number : FlatFileStorage.vaultNumbers(yaml)) {
+                    String data = yaml.getString("vault" + number);
+                    if (data != null && !data.isEmpty()) {
+                        out.write(holder, number, data);
+                        imported[0]++;
+                    }
+                }
+                if (imported[0] > before) {
+                    imported[1]++;
                 }
             }
-            if (imported) {
-                players++;
+            if (!unreadable.isEmpty()) {
+                throw new StorageException("Nothing has been imported because these files can't be read: " + String.join(", ", unreadable)
+                        + ". Repair them, or move them out of '" + dir + "' to import the rest without them");
             }
-        }
-        log.info("Imported " + vaults + " vaults for " + players + " players into " + sql.name() + ". Flatfile data kept as backup.");
+        });
+        log.info("Imported " + imported[0] + " vaults for " + imported[1] + " players into " + sql.name() + ". Flatfile data kept as backup.");
     }
 }

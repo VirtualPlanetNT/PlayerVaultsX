@@ -19,6 +19,7 @@
 package com.drtshock.playervaults.vaultmanagement;
 
 import com.drtshock.playervaults.PlayerVaults;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import com.drtshock.playervaults.vaultmanagement.storage.VaultStorage;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
@@ -29,23 +30,36 @@ import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.scheduler.BukkitRunnable;
 
+import java.io.File;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.logging.Level;
 
 /**
  * High-level vault operations. Item (de)serialization stays here via
  * {@link CardboardBoxSerialization}; the actual persistence is delegated to a {@link VaultStorage}
  * backend (flatfile / H2 / MariaDB) selected in the config.
+ * <p>
+ * The methods that read throw {@link StorageException} when they can't tell what is stored, which is not the
+ * same as the vault being empty or not existing.
  */
 public class VaultManager {
 
     private static VaultManager instance;
     private final PlayerVaults plugin;
     private final VaultStorage storage;
+    private final PendingSaves pending;
+    private boolean closing;
+    private boolean skipStorage;
 
     public VaultManager(PlayerVaults plugin) {
         this.plugin = plugin;
         this.storage = plugin.getStorage();
+        this.pending = new PendingSaves(new File(plugin.getDataFolder(), "rescue"), this.storage, plugin.getLogger());
+        if (this.storage.isAvailable()) {
+            this.pending.load();
+        }
         instance = this;
     }
 
@@ -64,11 +78,33 @@ public class VaultManager {
      * @param inventory The inventory to be saved.
      * @param target The player of whose file to save to.
      * @param number The vault number.
+     * @return true if it is stored. If false, the storage has not accepted it yet: the contents are kept, the
+     * vault is opened from them, and they will be stored as soon as possible, even after a restart.
+     * @throws IllegalStateException if the items can't be serialized. In this case nothing is kept.
      */
-    public void saveVault(Inventory inventory, String target, int number) {
+    public boolean saveVault(Inventory inventory, String target, int number) {
         String serialized = CardboardBoxSerialization.toStorage(inventory, target);
-        this.storage.saveVault(target, number, serialized);
-        PlayerVaults.debug("Saved vault for " + target);
+        if (this.pending.replace(target, number, serialized)) {
+            return false;
+        }
+        if (!this.skipStorage) {
+            try {
+                this.storage.saveVault(target, number, serialized);
+                PlayerVaults.debug("Saved vault for " + target);
+                return true;
+            } catch (StorageException e) {
+                this.plugin.getLogger().log(Level.SEVERE, "Could not save vault " + number + " of " + target + ". Its contents are kept and will be saved later.", e);
+                // Each attempt on a dead database takes seconds, and a server that takes too long to stop gets killed.
+                this.skipStorage = this.closing;
+            }
+        }
+        this.pending.add(target, number, serialized);
+        return false;
+    }
+
+    private String read(String holder, int number) throws StorageException {
+        String unsaved = this.pending.get(holder, number);
+        return unsaved != null ? unsaved : this.storage.loadVault(holder, number);
     }
 
     /**
@@ -76,8 +112,9 @@ public class VaultManager {
      *
      * @param player The holder of the vault.
      * @param number The vault number.
+     * @throws StorageException if it can't be read. It must not be opened as an empty vault.
      */
-    public Inventory loadOwnVault(Player player, int number, int size) {
+    public Inventory loadOwnVault(Player player, int number, int size) throws StorageException {
         if (size % 9 != 0) {
             size = PlayerVaults.getInstance().getDefaultVaultSize();
         }
@@ -92,7 +129,7 @@ public class VaultManager {
         }
 
         VaultHolder vaultHolder = new VaultHolder(number);
-        String data = this.storage.loadVault(player.getUniqueId().toString(), number);
+        String data = read(player.getUniqueId().toString(), number);
         if (data == null) {
             PlayerVaults.debug("No vault matching number");
             Inventory inv = Bukkit.createInventory(vaultHolder, size, title);
@@ -107,8 +144,9 @@ public class VaultManager {
      *
      * @param name The holder of the vault.
      * @param number The vault number.
+     * @throws StorageException if it can't be read. It must not be opened as an empty vault.
      */
-    public Inventory loadOtherVault(String name, int number, int size) {
+    public Inventory loadOtherVault(String name, int number, int size) throws StorageException {
         if (size % 9 != 0) {
             size = PlayerVaults.getInstance().getDefaultVaultSize();
         }
@@ -132,7 +170,7 @@ public class VaultManager {
             PlayerVaults.debug("Already open");
             inv = PlayerVaults.getInstance().getOpenInventories().get(info.toString());
         } else {
-            String data = this.storage.loadVault(holder, number);
+            String data = read(holder, number);
             inv = getInventory(vaultHolder, holder, data, size, number, title);
             PlayerVaults.getInstance().getOpenInventories().put(info.toString(), inv);
         }
@@ -145,14 +183,10 @@ public class VaultManager {
      * @param data the serialized vault data, may be null.
      * @return inventory (empty if data is null/blank).
      */
-    private Inventory getInventory(InventoryHolder owner, String ownerName, String data, int size, int number, String title) {
+    private Inventory getInventory(InventoryHolder owner, String ownerName, String data, int size, int number, String title) throws StorageException {
         Inventory inventory = Bukkit.createInventory(owner, size, title);
 
         ItemStack[] deserialized = CardboardBoxSerialization.fromStorage(data, ownerName);
-        if (deserialized == null) {
-            PlayerVaults.debug("Loaded vault for " + ownerName + " as null");
-            return inventory;
-        }
 
         // Check if deserialized has more used slots than the limit here.
         // Happens on change of permission or if people used the broken version.
@@ -177,10 +211,11 @@ public class VaultManager {
      *
      * @param holder The holder of the vault.
      * @param number The vault number.
-     * @return The inventory of the specified holder and vault number. Can be null.
+     * @return The inventory of the specified holder and vault number. Empty if the vault does not exist.
+     * @throws StorageException if it can't be read.
      */
-    public Inventory getVault(String holder, int number) {
-        String serialized = this.storage.loadVault(holder, number);
+    public Inventory getVault(String holder, int number) throws StorageException {
+        String serialized = read(holder, number);
         ItemStack[] contents = CardboardBoxSerialization.fromStorage(serialized, holder);
         Inventory inventory = Bukkit.createInventory(null, contents.length, holder + " vault " + number);
         inventory.setContents(contents);
@@ -193,9 +228,10 @@ public class VaultManager {
      * @param holder holder of the vault.
      * @param number vault number.
      * @return true if the vault exists, otherwise false.
+     * @throws StorageException if it can't be known.
      */
-    public boolean vaultExists(String holder, int number) {
-        return this.storage.exists(holder, number);
+    public boolean vaultExists(String holder, int number) throws StorageException {
+        return this.pending.get(holder, number) != null || this.storage.exists(holder, number);
     }
 
     /**
@@ -203,13 +239,17 @@ public class VaultManager {
      *
      * @param holder holder
      * @return a set of the holder's vault numbers.
+     * @throws StorageException if they can't be read.
      */
-    public Set<Integer> getVaultNumbers(String holder) {
-        return this.storage.listVaults(holder);
+    public Set<Integer> getVaultNumbers(String holder) throws StorageException {
+        Set<Integer> numbers = new HashSet<>(this.storage.listVaults(holder));
+        numbers.addAll(this.pending.numbers(holder));
+        return numbers;
     }
 
-    public void deleteAllVaults(String holder) {
-        this.storage.deleteAll(holder);
+    /** @throws StorageException if they could not be deleted; they are all still there. */
+    public void deleteAllVaults(String holder) throws StorageException {
+        this.pending.deleteAll(holder);
     }
 
     /**
@@ -223,7 +263,14 @@ public class VaultManager {
         new BukkitRunnable() {
             @Override
             public void run() {
-                storage.deleteVault(holder, number);
+                try {
+                    pending.delete(holder, number);
+                } catch (StorageException e) {
+                    plugin.getLogger().log(Level.SEVERE, "Could not delete vault " + number + " of " + holder + ". It is still there.", e);
+                    if (plugin.isEnabled()) {
+                        plugin.getServer().getScheduler().runTask(plugin, () -> plugin.getTL().vaultDeleteFailed().title().send(sender));
+                    }
+                }
             }
         }.runTaskAsynchronously(PlayerVaults.getInstance());
 
@@ -242,11 +289,40 @@ public class VaultManager {
 
     /** Hint that a holder is about to be used (called on join). Should only be run asynchronously. */
     public void cachePlayerVaultFile(String holder) {
-        this.storage.preload(holder);
+        try {
+            this.storage.preload(holder);
+        } catch (StorageException e) {
+            this.plugin.getLogger().log(Level.SEVERE, "Could not read the vaults of " + holder + ". They can't be opened, and will not be modified, until this is fixed.", e);
+        }
     }
 
     /** Hint that a holder is no longer needed (called on quit). */
     public void removeCachedPlayerVaultFile(String holder) {
         this.storage.unload(holder);
+    }
+
+    /** @return false if the storage could not be started, so vaults can't be used at all. */
+    public boolean isAvailable() {
+        return this.storage.isAvailable();
+    }
+
+    /** @return how many vaults are waiting for the storage to accept them. */
+    public int getPendingSaves() {
+        return this.pending.size();
+    }
+
+    /** Tries to store the vaults that could not be saved. Should only be run asynchronously. */
+    public void retryPendingSaves() {
+        this.pending.retry();
+    }
+
+    /** From now on, the first failed save makes the rest go straight to the rescue folder. */
+    public void prepareToClose() {
+        this.closing = true;
+    }
+
+    /** Leaves on disk whatever the storage has not accepted. Has to be called before closing the storage. */
+    public void close() {
+        this.pending.close();
     }
 }
