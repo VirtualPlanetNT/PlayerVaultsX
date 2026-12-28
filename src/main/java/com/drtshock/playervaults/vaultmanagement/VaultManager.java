@@ -22,6 +22,7 @@ import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import com.drtshock.playervaults.vaultmanagement.storage.VaultStorage;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -31,6 +32,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.scheduler.BukkitRunnable;
 
 import java.io.File;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -50,7 +52,7 @@ public class VaultManager {
     private final PlayerVaults plugin;
     private final VaultStorage storage;
     private final PendingSaves pending;
-    private boolean closing;
+    private boolean batch;
     private boolean skipStorage;
 
     public VaultManager(PlayerVaults plugin) {
@@ -94,12 +96,44 @@ public class VaultManager {
                 return true;
             } catch (StorageException e) {
                 this.plugin.getLogger().log(Level.SEVERE, "Could not save vault " + number + " of " + target + ". Its contents are kept and will be saved later.", e);
-                // Each attempt on a dead database takes seconds, and a server that takes too long to stop gets killed.
-                this.skipStorage = this.closing;
+                this.skipStorage = this.batch;
             }
         }
         this.pending.add(target, number, serialized);
         return false;
+    }
+
+    /**
+     * Same as {@link #saveVault(Inventory, String, int)}, and then saves the players who may have moved items
+     * between the vault and their inventory. If only one of the two were on disk when the server crashes, those
+     * items would come back in both places, or in neither.
+     *
+     * @param users The players who have, or had until now, the vault open.
+     */
+    public boolean saveVault(Inventory inventory, String target, int number, Collection<Player> users) {
+        boolean stored = saveVault(inventory, target, number);
+        // In this order: the storage can take seconds to fail, and a crash then would find both as they were.
+        users.forEach(Player::saveData);
+        return stored;
+    }
+
+    /**
+     * What a player has on the cursor is not saved with the player, and is not in the vault either. It goes to
+     * the saved copy of the vault, if there is room, so that a crash doesn't lose it.
+     *
+     * @param users The players who keep the vault open. Whoever closes it drops the item, so it would be duplicated.
+     * @return A copy of the vault, only to be saved.
+     */
+    public static Inventory withItemsOnCursor(Inventory vault, Collection<Player> users) {
+        Inventory copy = Bukkit.createInventory(null, vault.getSize());
+        copy.setContents(vault.getContents());
+        for (Player player : users) {
+            ItemStack held = player.getItemOnCursor();
+            if (held != null && held.getType() != Material.AIR) {
+                copy.addItem(held.clone());
+            }
+        }
+        return copy;
     }
 
     private String read(String holder, int number) throws StorageException {
@@ -316,9 +350,18 @@ public class VaultManager {
         this.pending.retry();
     }
 
-    /** From now on, the first failed save makes the rest go straight to the rescue folder. */
-    public void prepareToClose() {
-        this.closing = true;
+    /**
+     * Runs something that saves several vaults. The first failure makes the rest go straight to the rescue
+     * folder: each attempt on a dead database takes seconds, and a server that doesn't respond gets killed.
+     */
+    public void saveInBatch(Runnable saves) {
+        this.batch = true;
+        try {
+            saves.run();
+        } finally {
+            this.batch = false;
+            this.skipStorage = false;
+        }
     }
 
     /** Leaves on disk whatever the storage has not accepted. Has to be called before closing the storage. */

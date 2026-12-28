@@ -88,7 +88,9 @@ public final class Storages {
         JdbcDataSource h2 = new JdbcDataSource();
         // Canonical because on Windows the 'Vaults' folder makes H2 create 'Vaults.mv.db'. With any other
         // spelling, connections opened after that look like a different (and locked) database.
-        h2.setURL("jdbc:h2:" + dbFile.getCanonicalPath() + ";DB_CLOSE_DELAY=-1");
+        // WRITE_DELAY=0 because by default what has been saved can take half a second to reach the disk, and
+        // the vault would come back as it was before if the server crashed in the meantime.
+        h2.setURL("jdbc:h2:" + dbFile.getCanonicalPath() + ";DB_CLOSE_DELAY=-1;WRITE_DELAY=0");
         h2.setUser("sa");
         h2.setPassword("");
         HikariDataSource ds = pool(h2, "PlayerVaultsX-H2", 10);

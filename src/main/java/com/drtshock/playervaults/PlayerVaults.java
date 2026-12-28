@@ -86,6 +86,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -375,8 +376,8 @@ public class PlayerVaults extends JavaPlugin {
     public void onDisable() {
         try {
             if (this.vaultManager != null) {
-                this.vaultManager.prepareToClose();
-                saveOpenVaults();
+                saveOpenVaults(false);
+                closeOpenVaults();
                 this.vaultManager.close();
             }
 
@@ -390,35 +391,53 @@ public class PlayerVaults extends JavaPlugin {
         }
     }
 
-    /** Saves each open vault once, to its owner, no matter who is looking at it or how many they are. */
-    private void saveOpenVaults() {
-        Set<String> done = new HashSet<>();
+    /**
+     * Saves each open vault once, to its owner, together with the players who have it open.
+     *
+     * @param stayOpen false if they are about to be closed, which drops what the players have on the cursor.
+     */
+    public void saveOpenVaults(boolean stayOpen) {
+        Map<String, List<Player>> users = new LinkedHashMap<>();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            VaultViewInfo info = this.inVault.get(player.getUniqueId().toString());
+            if (info != null) {
+                users.computeIfAbsent(info.toString(), key -> new ArrayList<>()).add(player);
+            }
+        }
+        this.vaultManager.saveInBatch(() -> users.values().forEach(viewers -> saveOpenVault(viewers, stayOpen)));
+    }
+
+    /** @param users everyone who has the same vault open. */
+    private void saveOpenVault(List<Player> users, boolean stayOpen) {
+        VaultViewInfo info = this.inVault.get(users.getFirst().getUniqueId().toString());
+        Inventory inventory = InventoryViewCompat.getTopInventory(users.getFirst().getOpenInventory());
+        if (inventory == null || !(inventory.getHolder() instanceof VaultHolder)) {
+            inventory = this.openInventories.get(info.toString());
+        }
+        if (inventory == null) {
+            getLogger().severe("Could not find the open inventory of vault " + info.getNumber() + " of " + info.getVaultName());
+            return;
+        }
+        if (stayOpen) {
+            inventory = VaultManager.withItemsOnCursor(inventory, users);
+        }
+        try {
+            if (!this.vaultManager.saveVault(inventory, info.getVaultName(), info.getNumber(), users)) {
+                users.forEach(player -> getTL().vaultSaveFailed().title().send(player));
+            }
+        } catch (IllegalStateException e) {
+            getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName(), e);
+        }
+    }
+
+    private void closeOpenVaults() {
         for (Player player : Bukkit.getOnlinePlayers()) {
             VaultViewInfo info = this.inVault.remove(player.getUniqueId().toString());
-            if (info == null) {
-                continue;
-            }
-            if (done.add(info.toString())) {
-                Inventory inventory = InventoryViewCompat.getTopInventory(player.getOpenInventory());
-                if (inventory == null || !(inventory.getHolder() instanceof VaultHolder)) {
-                    inventory = this.openInventories.get(info.toString());
-                }
-                if (inventory == null) {
-                    getLogger().severe("Could not find the open inventory of vault " + info.getNumber() + " of " + info.getVaultName());
-                } else {
-                    try {
-                        if (!this.vaultManager.saveVault(inventory, info.getVaultName(), info.getNumber())) {
-                            getTL().vaultSaveFailed().title().send(player);
-                        }
-                    } catch (IllegalStateException e) {
-                        getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName(), e);
-                    }
-                }
+            if (info != null) {
                 this.openInventories.remove(info.toString());
+                debug("Closing vault for " + player.getName());
+                player.closeInventory();
             }
-            debug("Closing vault for " + player.getName());
-            // Right after saving, so that they can't make further edits if the process hangs.
-            player.closeInventory();
         }
     }
 
