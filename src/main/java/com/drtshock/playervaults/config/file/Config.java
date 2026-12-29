@@ -106,6 +106,7 @@ public class Config {
                  h2       - embedded SQL database in the plugin folder (no setup, single server).
                  mariadb  - external MariaDB/MySQL server (configure below).
                 Switching to h2/mariadb auto-imports existing flatfile vaults once (flatfile is kept as a backup).
+                They are not imported again if the database is emptied later. To do so, delete Vaults/ALREADY_IMPORTED.txt.
                 If the chosen storage can't be started, vaults are blocked until it is fixed; no other one is used instead.""")
         private String storageType = "flatfile";
 
