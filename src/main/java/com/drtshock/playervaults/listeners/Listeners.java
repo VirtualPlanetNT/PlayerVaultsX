@@ -38,6 +38,7 @@ import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -48,15 +49,19 @@ import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.logging.Level;
 
 public class Listeners implements Listener {
 
     public final PlayerVaults plugin;
     private final VaultManager vaultManager = VaultManager.getInstance();
+    // Players who have dropped something from a vault that has not been saved since
+    private final Set<UUID> dropped = new HashSet<>();
     private boolean savedThisTick;
 
     public Listeners(PlayerVaults playerVaults) {
@@ -123,6 +128,24 @@ public class Listeners implements Listener {
         this.savedThisTick = true;
         Bukkit.getScheduler().runTask(plugin, () -> this.savedThisTick = false);
         plugin.saveOpenVaults(true);
+    }
+
+    /**
+     * Whoever picks up the item can be saved with it while the vault it came from is still open. If the server
+     * crashed then, the vault would come back with the item too.
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDrop(PlayerDropItemEvent event) {
+        UUID player = event.getPlayer().getUniqueId();
+        if (!plugin.getInVault().containsKey(player.toString()) || !this.dropped.add(player)) {
+            return;
+        }
+        // Not now, because the item may still be on the cursor. Nobody can pick it up for 40 ticks, so waiting
+        // is safe, and dropping a lot of items doesn't save the vault for each one.
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            this.dropped.remove(player);
+            plugin.saveOpenVault(player);
+        }, 20);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

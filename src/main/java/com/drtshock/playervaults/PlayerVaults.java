@@ -397,6 +397,21 @@ public class PlayerVaults extends JavaPlugin {
      * @param stayOpen false if they are about to be closed, which drops what the players have on the cursor.
      */
     public void saveOpenVaults(boolean stayOpen) {
+        Map<String, List<Player>> users = getVaultUsers();
+        this.vaultManager.saveInBatch(() -> users.values().forEach(viewers -> saveOpenVault(viewers, stayOpen)));
+    }
+
+    /** Same, but only the vault that this player has open, if any. It stays open. */
+    public void saveOpenVault(UUID player) {
+        VaultViewInfo info = this.inVault.get(player.toString());
+        List<Player> users = info == null ? null : getVaultUsers().get(info.toString());
+        if (users != null) {
+            saveOpenVault(users, true);
+        }
+    }
+
+    /** @return who has each open vault open. */
+    private Map<String, List<Player>> getVaultUsers() {
         Map<String, List<Player>> users = new LinkedHashMap<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
             VaultViewInfo info = this.inVault.get(player.getUniqueId().toString());
@@ -404,7 +419,7 @@ public class PlayerVaults extends JavaPlugin {
                 users.computeIfAbsent(info.toString(), key -> new ArrayList<>()).add(player);
             }
         }
-        this.vaultManager.saveInBatch(() -> users.values().forEach(viewers -> saveOpenVault(viewers, stayOpen)));
+        return users;
     }
 
     /** @param users everyone who has the same vault open. */
