@@ -20,14 +20,12 @@ package com.drtshock.playervaults.vaultmanagement;
 
 import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.util.Permission;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.RegisteredServiceProvider;
-
-import java.io.File;
 
 /**
  * A class that handles all economy operations.
@@ -67,8 +65,9 @@ public class EconomyOperations {
      * @param player The player to pay.
      * @param number The vault number to open.
      * @return The transaction success.
+     * @throws StorageException if it can't be known whether the vault exists. Nothing has been charged.
      */
-    public static boolean payToOpen(Player player, int number) {
+    public static boolean payToOpen(Player player, int number) throws StorageException {
         if (!PlayerVaults.getInstance().isEconomyEnabled() || player.hasPermission(Permission.FREE)) {
             return true;
         }
@@ -117,20 +116,14 @@ public class EconomyOperations {
      * @param player The player to receive the money.
      * @param number The vault number to delete.
      * @return The transaction success.
+     * @throws StorageException if it can't be known whether the vault exists. Nothing has been refunded.
      */
-    public static boolean refundOnDelete(Player player, int number) {
+    public static boolean refundOnDelete(Player player, int number) throws StorageException {
         if (!PlayerVaults.getInstance().isEconomyEnabled() || PlayerVaults.getInstance().getConf().getEconomy().getRefundOnDelete() == 0 || player.hasPermission(Permission.FREE)) {
             return true;
         }
 
-        File playerFile = new File(PlayerVaults.getInstance().getVaultData(), player.getUniqueId().toString() + ".yml");
-        if (playerFile.exists()) {
-            YamlConfiguration playerData = YamlConfiguration.loadConfiguration(playerFile);
-            if (playerData.getString("vault" + number) == null) {
-                PlayerVaults.getInstance().getTL().vaultDoesNotExist().title().send(player);
-                return false;
-            }
-        } else {
+        if (!VaultManager.getInstance().vaultExists(player.getUniqueId().toString(), number)) {
             PlayerVaults.getInstance().getTL().vaultDoesNotExist().title().send(player);
             return false;
         }

@@ -34,10 +34,15 @@ import com.drtshock.playervaults.listeners.VaultPreloadListener;
 import com.drtshock.playervaults.placeholder.Papi;
 import com.drtshock.playervaults.tasks.Cleanup;
 import com.drtshock.playervaults.util.ComponentDispatcher;
+import com.drtshock.playervaults.util.EnchantmentCompat;
+import com.drtshock.playervaults.util.InventoryViewCompat;
 import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.EconomyOperations;
+import com.drtshock.playervaults.vaultmanagement.VaultHolder;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultViewInfo;
+import com.drtshock.playervaults.vaultmanagement.storage.Storages;
+import com.drtshock.playervaults.vaultmanagement.storage.VaultStorage;
 import com.google.gson.Gson;
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
@@ -47,7 +52,6 @@ import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.Registry;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.InvalidConfigurationException;
@@ -82,6 +86,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -111,8 +116,9 @@ public class PlayerVaults extends JavaPlugin {
     private boolean saveQueued;
     private boolean backupsEnabled;
     private File backupsFolder;
-    private File uuidData;
     private File vaultData;
+    private VaultStorage storage;
+    private VaultManager vaultManager;
     private String _versionString;
     private int maxVaultAmountPermTest;
     private Metrics metrics;
@@ -155,9 +161,14 @@ public class PlayerVaults extends JavaPlugin {
         DEBUG = getConf().isDebug();
         debug("config", time);
         time = System.currentTimeMillis();
-        vaultData = new File(this.getDataFolder(), "newvaults");
-        Conversion.convert(this);
-        new VaultManager(this);
+        vaultData = new File(this.getDataFolder(), "Vaults");
+        migrateLegacyVaultFolder();
+        this.backupsEnabled = this.getConf().getStorage().getFlatFile().isBackups(); // the storage reads it when created
+        this.storage = Storages.create(this);
+        if (this.storage.isAvailable()) {
+            getLogger().info("Using '" + this.storage.name() + "' storage backend.");
+        }
+        this.vaultManager = new VaultManager(this);
         debug("conversion", time);
         time = System.currentTimeMillis();
         debug("uuidvaultmanager", time);
@@ -167,7 +178,6 @@ public class PlayerVaults extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new SignListener(this), this);
         debug("registering listeners", time);
         time = System.currentTimeMillis();
-        this.backupsEnabled = this.getConf().getStorage().getFlatFile().isBackups();
         this.maxVaultAmountPermTest = this.getConf().getMaxVaultAmountPermTest();
         loadSigns();
         debug("loaded signs", time);
@@ -197,6 +207,10 @@ public class PlayerVaults extends JavaPlugin {
                 }
             }
         }.runTaskTimer(this, 20, 20);
+
+        if (this.storage.isAvailable()) {
+            getServer().getScheduler().runTaskTimerAsynchronously(this, this.vaultManager::retryPendingSaves, 100, 200);
+        }
 
         this.metrics = new Metrics(this, 6905);
         Plugin vault = getServer().getPluginManager().getPlugin("Vault");
@@ -360,25 +374,85 @@ public class PlayerVaults extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (this.inVault.containsKey(player.getUniqueId().toString())) {
-                Inventory inventory = player.getOpenInventory().getTopInventory();
-                if (inventory.getViewers().size() == 1) {
-                    VaultViewInfo info = this.inVault.get(player.getUniqueId().toString());
-                    VaultManager.getInstance().saveVault(inventory, player.getUniqueId().toString(), info.getNumber());
-                    this.openInventories.remove(info.toString());
-                    // try this to make sure that they can't make further edits if the process hangs.
-                    player.closeInventory();
-                }
+        try {
+            if (this.vaultManager != null) {
+                saveOpenVaults(false);
+                closeOpenVaults();
+                this.vaultManager.close();
+            }
 
-                this.inVault.remove(player.getUniqueId().toString());
+            if (getConf().getPurge().isEnabled()) {
+                saveSignsFile();
+            }
+        } finally {
+            if (this.storage != null) {
+                this.storage.close();
+            }
+        }
+    }
+
+    /**
+     * Saves each open vault once, to its owner, together with the players who have it open.
+     *
+     * @param stayOpen false if they are about to be closed, which drops what the players have on the cursor.
+     */
+    public void saveOpenVaults(boolean stayOpen) {
+        Map<String, List<Player>> users = getVaultUsers();
+        this.vaultManager.saveInBatch(() -> users.values().forEach(viewers -> saveOpenVault(viewers, stayOpen)));
+    }
+
+    /** Same, but only the vault that this player has open, if any. It stays open. */
+    public void saveOpenVault(UUID player) {
+        VaultViewInfo info = this.inVault.get(player.toString());
+        List<Player> users = info == null ? null : getVaultUsers().get(info.toString());
+        if (users != null) {
+            saveOpenVault(users, true);
+        }
+    }
+
+    /** @return who has each open vault open. */
+    private Map<String, List<Player>> getVaultUsers() {
+        Map<String, List<Player>> users = new LinkedHashMap<>();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            VaultViewInfo info = this.inVault.get(player.getUniqueId().toString());
+            if (info != null) {
+                users.computeIfAbsent(info.toString(), key -> new ArrayList<>()).add(player);
+            }
+        }
+        return users;
+    }
+
+    /** @param users everyone who has the same vault open. */
+    private void saveOpenVault(List<Player> users, boolean stayOpen) {
+        VaultViewInfo info = this.inVault.get(users.getFirst().getUniqueId().toString());
+        Inventory inventory = InventoryViewCompat.getTopInventory(users.getFirst().getOpenInventory());
+        if (inventory == null || !(inventory.getHolder() instanceof VaultHolder)) {
+            inventory = this.openInventories.get(info.toString());
+        }
+        if (inventory == null) {
+            getLogger().severe("Could not find the open inventory of vault " + info.getNumber() + " of " + info.getVaultName());
+            return;
+        }
+        if (stayOpen) {
+            inventory = VaultManager.withItemsOnCursor(inventory, users);
+        }
+        try {
+            if (!this.vaultManager.saveVault(inventory, info.getVaultName(), info.getNumber(), users)) {
+                users.forEach(player -> getTL().vaultSaveFailed().title().send(player));
+            }
+        } catch (IllegalStateException e) {
+            getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName(), e);
+        }
+    }
+
+    private void closeOpenVaults() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            VaultViewInfo info = this.inVault.remove(player.getUniqueId().toString());
+            if (info != null) {
+                this.openInventories.remove(info.toString());
                 debug("Closing vault for " + player.getName());
                 player.closeInventory();
             }
-        }
-
-        if (getConf().getPurge().isEnabled()) {
-            saveSignsFile();
         }
     }
 
@@ -394,16 +468,7 @@ public class PlayerVaults extends JavaPlugin {
     }
 
     private void loadConfig() {
-        File configYaml = new File(this.getDataFolder(), "config.yml");
-        if (!(new File(this.getDataFolder(), "config.conf").exists()) && configYaml.exists()) {
-            this.config.setFromConfig(this.getLogger(), this.getConfig());
-            try {
-                Files.move(configYaml.toPath(), this.getDataFolder().toPath().resolve("old_unused_config.yml"));
-            } catch (Exception e) {
-                this.getLogger().log(Level.SEVERE, "Failed to move config for backup: " + e.getMessage());
-                configYaml.deleteOnExit();
-            }
-        }
+        archiveLegacyHocon("config");
 
         try {
             Loader.loadAndSave("config", this.config);
@@ -432,7 +497,7 @@ public class PlayerVaults extends JavaPlugin {
             }
             boolean badEnch = false;
             for (String s : getConf().getItemBlocking().getEnchantmentsBlocked()) {
-                Enchantment ench = Registry.ENCHANTMENT.match(s);
+                Enchantment ench = EnchantmentCompat.match(s);
                 if (ench != null) {
                     blockedEnchs.add(ench);
                 } else {
@@ -441,7 +506,7 @@ public class PlayerVaults extends JavaPlugin {
                 }
             }
             if (badEnch) {
-                this.getLogger().info("Valid enchantent options: " + Registry.ENCHANTMENT.stream().map(e -> e.getKey().toString()).collect(Collectors.joining(", ")));
+                this.getLogger().info("Valid enchantent options: " + EnchantmentCompat.validOptions());
             }
         }
         try {
@@ -451,31 +516,30 @@ public class PlayerVaults extends JavaPlugin {
             this.blockWithoutModelData = false;
         }
 
-        File lang = new File(this.getDataFolder(), "lang");
-        if (lang.exists()) {
-            this.getLogger().warning("There is no clean way for us to migrate your old lang data.");
-            this.getLogger().warning("If you made any customizations, or used another language, you need to migrate the info to the new format in lang.conf");
-            try {
-                Files.move(lang.toPath(), lang.getParentFile().toPath().resolve("old_unused_lang"));
-            } catch (Exception e) {
-                this.getLogger().log(Level.SEVERE, "Failed to rename lang folder as it is no longer used: " + e.getMessage());
-                configYaml.deleteOnExit();
-            }
-        }
+        archiveLegacyHocon("lang");
 
         try {
-            Path langPath = this.getDataFolder().toPath().resolve("lang.conf");
-            if (Files.exists(langPath)) {
-                List<String> lines = Files.readAllLines(langPath);
-                List<String> updatedLines = new ArrayList<>();
-                lines.forEach(line -> updatedLines.add(line.replaceAll("\\{(vault|player|price|count|item)}", "<$1>")));
-                Files.write(langPath, updatedLines.stream().collect(Collectors.joining("\n")).getBytes());
-            }
             Loader.loadAndSave("lang", this.translation);
         } catch (IOException | IllegalAccessException e) {
             this.getLogger().log(Level.SEVERE, "Could not load lang.", e);
         }
-        this.translation.cleanupMiniMessup();
+    }
+
+    /**
+     * Clean break to YAML: if an old HOCON {@code <name>.conf} is still present and no
+     * {@code <name>.yml} exists yet, archive it so the admin can copy custom values over.
+     */
+    private void archiveLegacyHocon(String name) {
+        Path folder = this.getDataFolder().toPath();
+        Path conf = folder.resolve(name + ".conf");
+        if (Files.exists(conf) && !Files.exists(folder.resolve(name + ".yml"))) {
+            try {
+                Files.move(conf, folder.resolve("old_unused_" + name + ".conf"));
+                this.getLogger().info("Migrated to YAML: archived " + name + ".conf as old_unused_" + name + ".conf. Re-apply any custom values in " + name + ".yml.");
+            } catch (Exception e) {
+                this.getLogger().warning("Could not archive old " + name + ".conf: " + e.getMessage());
+            }
+        }
     }
 
     public Config getConf() {
@@ -484,6 +548,18 @@ public class PlayerVaults extends JavaPlugin {
 
     private void loadSigns() {
         File signs = new File(getDataFolder(), "signs.yml");
+        this.signsFile = signs;
+
+        if (!getConf().isSigns()) {
+            // Signs disabled: never create signs.yml. Tidy up an empty leftover, but keep one that
+            // still holds data (so temporarily disabling signs doesn't lose registered signs).
+            if (signs.exists() && YamlConfiguration.loadConfiguration(signs).getKeys(false).isEmpty()) {
+                signs.delete();
+            }
+            this.signs = new YamlConfiguration(); // in-memory only, never written while disabled
+            return;
+        }
+
         if (!signs.exists()) {
             try {
                 signs.createNewFile();
@@ -493,7 +569,6 @@ public class PlayerVaults extends JavaPlugin {
                 e.printStackTrace();
             }
         }
-        this.signsFile = signs;
         this.signs = YamlConfiguration.loadConfiguration(signs);
     }
 
@@ -562,15 +637,24 @@ public class PlayerVaults extends JavaPlugin {
         return this.vaultData;
     }
 
+    public VaultStorage getStorage() {
+        return this.storage;
+    }
+
     /**
-     * Get the legacy UUID vault data folder.
-     * Deprecated in favor of base64 data.
-     *
-     * @return uuid folder
+     * One-time rename of the legacy "newvaults" data folder to "Vaults". Only renames an existing
+     * folder; it never creates one (so SQL backends leave no empty flatfile folder behind).
      */
-    @Deprecated
-    public File getUuidData() {
-        return this.uuidData;
+    private void migrateLegacyVaultFolder() {
+        File legacy = new File(this.getDataFolder(), "newvaults");
+        if (legacy.isDirectory() && !this.vaultData.exists()) {
+            if (legacy.renameTo(this.vaultData)) {
+                getLogger().info("Renamed legacy vault folder 'newvaults' -> 'Vaults'.");
+            } else {
+                getLogger().warning("Could not rename 'newvaults' to 'Vaults'; continuing to use 'newvaults'.");
+                this.vaultData = legacy;
+            }
+        }
     }
 
     public boolean isBackupsEnabled() {

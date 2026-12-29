@@ -1,6 +1,7 @@
 package com.drtshock.playervaults.vaultmanagement;
 
 import com.drtshock.playervaults.PlayerVaults;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import dev.kitteh.cardboardbox.CardboardBox;
 import org.bukkit.Material;
 import org.bukkit.inventory.Inventory;
@@ -11,16 +12,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Base64;
-import java.util.List;
-import java.util.logging.Level;
-import java.util.stream.Collectors;
 
 public class CardboardBoxSerialization {
-    private record BadData(String message, String data) {
-    }
-
     public static String toStorage(Inventory inventory, String target) {
         try {
             return Base64.getMimeEncoder().encodeToString(writeInventory(inventory.getContents()));
@@ -29,7 +23,11 @@ public class CardboardBoxSerialization {
         }
     }
 
-    public static ItemStack[] fromStorage(String data, String target) {
+    /**
+     * @throws StorageException if any of the items can't be read. There is no partial result: whatever was
+     * missing from it would be lost for good as soon as the vault was saved again.
+     */
+    public static ItemStack[] fromStorage(String data, String target) throws StorageException {
         if (data == null || data.isEmpty()) {
             ItemStack[] i = new ItemStack[6 * 9];
             for (int x = 0; x < i.length; x++) {
@@ -40,35 +38,30 @@ public class CardboardBoxSerialization {
 
         try {
             DataInputStream input = new DataInputStream(new ByteArrayInputStream(Base64.getMimeDecoder().decode(data)));
-            ItemStack[] contents = new ItemStack[input.readInt()];
-            List<BadData> exceptional = new ArrayList<>();
+            ItemStack[] contents = new ItemStack[readLength(input)];
             for (int i = 0; i < contents.length; i++) {
-                int len = input.readInt();
-                byte[] itemBytes = new byte[len];
+                byte[] itemBytes = new byte[readLength(input)];
                 input.readFully(itemBytes);
-                try {
-                    contents[i] = CardboardBox.deserializeItem(itemBytes);
-                } catch (Exception e) {
-                    if (e.getMessage().startsWith("Cardboard Box")) {
-                        throw e;
-                    }
-                    exceptional.add(new BadData(e.getMessage(), Base64.getMimeEncoder().encodeToString(itemBytes)));
-                    contents[i] = new ItemStack(Material.AIR);
+                contents[i] = CardboardBox.deserializeItem(itemBytes);
+                // An empty slot is a single byte. Anything longer was an item, even if it is now read as nothing.
+                if (itemBytes.length > 1 && (contents[i] == null || contents[i].getType() == Material.AIR)) {
+                    throw new IOException("The item in slot " + i + " is not known to this server");
                 }
-            }
-            if (!exceptional.isEmpty()) {
-                String output = exceptional.stream().map(e -> e.message + "\n" + e.data).collect(Collectors.joining("\n"));
-                PlayerVaults.getInstance().addException(new IllegalStateException("Failed to load items for " + target + "\n" + output));
-                PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Failed to load items for " + target);
-                PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Items:\n" + output);
             }
             return contents;
         } catch (Exception e) {
             PlayerVaults.getInstance().addException(new IllegalStateException("Failed to load items for " + target + "\n" + data, e));
-            PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Failed to load items for " + target, e);
-            PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Data: " + data);
-            return null;
+            throw new StorageException("The stored items of " + target + " can't be read", e);
         }
+    }
+
+    /** No length can be greater than what is left to read. Without this, damaged data could ask for gigabytes. */
+    private static int readLength(DataInputStream input) throws IOException {
+        int length = input.readInt();
+        if (length < 0 || length > input.available()) {
+            throw new IOException("Damaged data: invalid length " + length);
+        }
+        return length;
     }
 
     public static byte[] writeInventory(ItemStack[] contents) throws IOException {

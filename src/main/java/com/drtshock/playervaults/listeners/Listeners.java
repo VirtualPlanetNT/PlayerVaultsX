@@ -21,6 +21,7 @@ package com.drtshock.playervaults.listeners;
 import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.config.file.Translation;
 import com.drtshock.playervaults.events.BlacklistedItemEvent;
+import com.drtshock.playervaults.util.InventoryViewCompat;
 import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.VaultHolder;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
@@ -37,57 +38,114 @@ import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.world.WorldSaveEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.UUID;
+import java.util.logging.Level;
 
 public class Listeners implements Listener {
 
     public final PlayerVaults plugin;
     private final VaultManager vaultManager = VaultManager.getInstance();
+    // Players who have dropped something from a vault that has not been saved since
+    private final Set<UUID> dropped = new HashSet<>();
+    private boolean savedThisTick;
 
     public Listeners(PlayerVaults playerVaults) {
         this.plugin = playerVaults;
     }
 
     public void saveVault(Player player, Inventory inventory) {
-        VaultViewInfo info = plugin.getInVault().remove(player.getUniqueId().toString());
-        if (info != null) {
-            boolean badDay = false;
-            if (!(inventory.getHolder() instanceof VaultHolder)) {
-                PlayerVaults.getInstance().getLogger().severe("Encountered lost vault situation for player '" + player.getName() + "', instead finding a '" + inventory.getType() + "' - attempting to save the vault if no viewers present");
-                badDay = true;
-                inventory = plugin.getOpenInventories().get(info.toString());
-                if (inventory == null) {
-                    PlayerVaults.getInstance().getLogger().severe("Could not find inventory");
-                    return;
-                }
-            }
-            Inventory inv = Bukkit.createInventory(null, inventory.getSize());
-            inv.setContents(inventory.getContents().clone());
+        saveVault(player, inventory, true);
+    }
 
-            PlayerVaults.debug(inventory.getType() + " " + inventory.getClass().getSimpleName());
-            if (inventory.getViewers().size() <= 1) {
-                PlayerVaults.debug("Saving!");
-                vaultManager.saveVault(inv, info.getVaultName(), info.getNumber());
-                plugin.getOpenInventories().remove(info.toString());
-            } else {
-                if (badDay) {
-                    PlayerVaults.getInstance().getLogger().severe("Viewers size >0: " + inventory.getViewers().stream().map(HumanEntity::getName).collect(Collectors.joining(", ")));
-                }
-                PlayerVaults.debug("Other viewers found, not saving! " + inventory.getViewers().stream().map(HumanEntity::getName).collect(Collectors.joining(" ")));
+    /** @param savePlayer false to save only the vault, and whoever else has it open. */
+    private void saveVault(Player player, Inventory inventory, boolean savePlayer) {
+        VaultViewInfo info = plugin.getInVault().remove(player.getUniqueId().toString());
+        if (info == null) {
+            return;
+        }
+        if (!(inventory.getHolder() instanceof VaultHolder)) {
+            plugin.getLogger().severe("Encountered lost vault situation for player '" + player.getName() + "', instead finding a '" + inventory.getType() + "' - attempting to save the vault");
+            inventory = plugin.getOpenInventories().get(info.toString());
+            if (inventory == null) {
+                plugin.getLogger().severe("Could not find inventory");
+                return;
             }
         }
+
+        List<Player> users = new ArrayList<>();
+        for (HumanEntity viewer : inventory.getViewers()) {
+            if (viewer instanceof Player other && !other.getUniqueId().equals(player.getUniqueId())) {
+                users.add(other);
+            }
+        }
+        boolean lastOne = users.isEmpty();
+        Inventory contents = VaultManager.withItemsOnCursor(inventory, users);
+        if (savePlayer) {
+            users.add(player);
+        }
+
+        PlayerVaults.debug("Saving! " + inventory.getType() + " " + inventory.getClass().getSimpleName());
+        try {
+            // Even if others keep it open: this player's inventory is saved on quit, and the vault has to match it.
+            if (!vaultManager.saveVault(contents, info.getVaultName(), info.getNumber(), users)) {
+                plugin.getTL().vaultSaveFailed().title().send(player);
+            }
+        } catch (IllegalStateException e) {
+            // Some item can't be serialized. The inventory stays in memory, and is what opens next time.
+            plugin.getLogger().log(Level.SEVERE, "Could not save vault " + info.getNumber() + " of " + info.getVaultName() + ". It is only in memory until the server stops.", e);
+            plugin.getTL().vaultSaveFailed().title().send(player);
+            return;
+        }
+        if (lastOne) {
+            plugin.getOpenInventories().remove(info.toString());
+        }
+    }
+
+    /**
+     * The autosave and /save-all save all the players and, in that same tick, fire this once per world. The
+     * vaults that are open have to be saved then too: see {@link VaultManager#saveVault(Inventory, String, int, java.util.Collection)}.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onWorldSave(WorldSaveEvent event) {
+        if (this.savedThisTick || plugin.getInVault().isEmpty()) {
+            return;
+        }
+        this.savedThisTick = true;
+        Bukkit.getScheduler().runTask(plugin, () -> this.savedThisTick = false);
+        plugin.saveOpenVaults(true);
+    }
+
+    /**
+     * Whoever picks up the item can be saved with it while the vault it came from is still open. If the server
+     * crashed then, the vault would come back with the item too.
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDrop(PlayerDropItemEvent event) {
+        UUID player = event.getPlayer().getUniqueId();
+        if (!plugin.getInVault().containsKey(player.toString()) || !this.dropped.add(player)) {
+            return;
+        }
+        // Not now, because the item may still be on the cursor. Nobody can pick it up for 40 ticks, so waiting
+        // is safe, and dropping a lot of items doesn't save the vault for each one.
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            this.dropped.remove(player);
+            plugin.saveOpenVault(player);
+        }, 20);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -100,17 +158,23 @@ public class Listeners implements Listener {
         if (plugin.getInVault().containsKey(p.getUniqueId().toString())) {
             return;
         }
-        saveVault(p, p.getOpenInventory().getTopInventory());
+        saveVault(p, InventoryViewCompat.getTopInventory(p.getOpenInventory()));
     }
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onQuit(PlayerQuitEvent event) {
-        saveVault(event.getPlayer(), event.getPlayer().getOpenInventory().getTopInventory());
+        saveVault(event.getPlayer(), InventoryViewCompat.getTopInventory(event.getPlayer().getOpenInventory()));
     }
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onDeath(PlayerDeathEvent event) {
-        saveVault(event.getEntity(), event.getEntity().getOpenInventory().getTopInventory());
+        Player player = event.getEntity();
+        if (!plugin.getInVault().containsKey(player.getUniqueId().toString())) {
+            return;
+        }
+        saveVault(player, InventoryViewCompat.getTopInventory(player.getOpenInventory()), false);
+        // The inventory still has what is being dropped. Saving it now would duplicate it.
+        Bukkit.getScheduler().runTask(plugin, player::saveData);
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -140,7 +204,7 @@ public class Listeners implements Listener {
             VaultViewInfo info = PlayerVaults.getInstance().getInVault().get(player.getUniqueId().toString());
             if (info != null) {
                 int num = info.getNumber();
-                String inventoryTitle = event.getView().getTitle();
+                String inventoryTitle = InventoryViewCompat.getTitle(event.getView());
                 String title = this.plugin.getVaultTitle(String.valueOf(num));
                 if (inventoryTitle.equalsIgnoreCase(title)) {
                     ItemStack[] items = new ItemStack[2];
@@ -181,7 +245,7 @@ public class Listeners implements Listener {
             VaultViewInfo info = PlayerVaults.getInstance().getInVault().get(player.getUniqueId().toString());
             if (info != null) {
                 int num = info.getNumber();
-                String inventoryTitle = event.getView().getTitle();
+                String inventoryTitle = InventoryViewCompat.getTitle(event.getView());
                 String title = this.plugin.getVaultTitle(String.valueOf(num));
                 if ((inventoryTitle != null && inventoryTitle.equalsIgnoreCase(title)) && event.getNewItems() != null) {
                     if (!player.hasPermission(Permission.BYPASS_BLOCKED_ITEMS)) {

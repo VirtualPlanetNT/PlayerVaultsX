@@ -21,7 +21,9 @@ package com.drtshock.playervaults.commands;
 import com.drtshock.playervaults.PlayerVaults;
 import com.drtshock.playervaults.converters.*;
 import com.drtshock.playervaults.util.Permission;
+import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultOperations;
+import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -52,7 +54,7 @@ public class ConvertCommand implements CommandExecutor {
     public boolean onCommand(final CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission(Permission.CONVERT)) {
             this.plugin.getTL().noPerms().title().send(sender);
-        } else {
+        } else if (!VaultOperations.denyIfUnavailable(sender)) {
             if (args.length == 0) {
                 sender.sendMessage("/" + label + " <all | plugin name>");
             } else {
@@ -82,6 +84,10 @@ public class ConvertCommand implements CommandExecutor {
                         }
                         VaultOperations.setLocked(false);
                         this.plugin.getTL().convertComplete().title().with("count", converted + "").send(sender);
+                        int pending = VaultManager.getInstance().getPendingSaves();
+                        if (pending > 0) {
+                            sender.sendMessage(ChatColor.RED.toString() + pending + " vault(s) could not be saved yet. They are kept and will be saved later; see the console.");
+                        }
                     }, 5);
                 }
             }

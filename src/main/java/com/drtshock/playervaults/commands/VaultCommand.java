@@ -23,13 +23,16 @@ import com.drtshock.playervaults.util.Permission;
 import com.drtshock.playervaults.vaultmanagement.VaultManager;
 import com.drtshock.playervaults.vaultmanagement.VaultOperations;
 import com.drtshock.playervaults.vaultmanagement.VaultViewInfo;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+
+import java.util.Set;
+import java.util.TreeSet;
 
 public class VaultCommand implements CommandExecutor {
     private final PlayerVaults plugin;
@@ -42,6 +45,10 @@ public class VaultCommand implements CommandExecutor {
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (VaultOperations.isLocked()) {
             this.plugin.getTL().locked().title().send(sender);
+            return true;
+        }
+
+        if (VaultOperations.denyIfUnavailable(sender)) {
             return true;
         }
 
@@ -65,13 +72,19 @@ public class VaultCommand implements CommandExecutor {
 
                     if ("list".equals(args[1])) {
                         String target = getTarget(args[0]);
-                        YamlConfiguration file = VaultManager.getInstance().getPlayerVaultFile(target, false);
-                        if (file == null) {
+                        Set<Integer> numbers;
+                        try {
+                            numbers = new TreeSet<>(VaultManager.getInstance().getVaultNumbers(target));
+                        } catch (StorageException e) {
+                            VaultOperations.reportUnreadable(sender, "the vaults of " + args[0], e);
+                            break;
+                        }
+                        if (numbers.isEmpty()) {
                             this.plugin.getTL().vaultDoesNotExist().title().send(sender);
                         } else {
                             StringBuilder sb = new StringBuilder();
-                            for (String key : file.getKeys(false)) {
-                                sb.append(key.replace("vault", "")).append(" ");
+                            for (int n : numbers) {
+                                sb.append(n).append(' ');
                             }
 
                             this.plugin.getTL().existingVaults().title().with("player", args[0]).with("vault", sb.toString().trim()).send(sender);
@@ -89,14 +102,25 @@ public class VaultCommand implements CommandExecutor {
 
                     String target = getTarget(args[0]);
 
-                    if (VaultOperations.openOtherVault(player, target, args[1])) {
-                        PlayerVaults.getInstance().getInVault().put(player.getUniqueId().toString(), new VaultViewInfo(target, number));
-                    } else {
-                        this.plugin.getTL().noOwnerFound().title().with("player", args[0]).send(sender);
+                    try {
+                        if (VaultOperations.tryOpenOtherVault(player, target, args[1], true)) {
+                            PlayerVaults.getInstance().getInVault().put(player.getUniqueId().toString(), new VaultViewInfo(target, number));
+                        } else {
+                            this.plugin.getTL().noOwnerFound().title().with("player", args[0]).send(sender);
+                        }
+                    } catch (StorageException e) {
+                        VaultOperations.reportUnreadable(sender, "vault " + number + " of " + args[0], e);
                     }
                     break;
                 default:
-                    this.plugin.getTL().help().title().send(sender);
+                    // Never advertise more vaults than the configured ceiling (matters for ops, who
+                    // hold every playervaults.amount.* permission up to maxVaultAmountPermTest).
+                    int maxVaults = Math.min(VaultOperations.countVaults(player), this.plugin.getMaxVaultAmountPermTest());
+                    if (maxVaults <= 0) {
+                        this.plugin.getTL().noVaultsAvailable().title().send(sender);
+                    } else {
+                        this.plugin.getTL().help().title().with("max", String.valueOf(maxVaults)).send(sender);
+                    }
             }
         } else {
             this.plugin.getTL().playerOnly().title().send(sender);

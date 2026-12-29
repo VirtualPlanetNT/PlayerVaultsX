@@ -19,14 +19,15 @@
 package com.drtshock.playervaults.vaultmanagement;
 
 import com.drtshock.playervaults.PlayerVaults;
+import com.drtshock.playervaults.util.InventoryViewCompat;
 import com.drtshock.playervaults.util.Permission;
+import com.drtshock.playervaults.vaultmanagement.storage.StorageException;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.CraftingInventory;
 import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.InventoryView;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 
 public class VaultOperations {
 
@@ -60,14 +62,41 @@ public class VaultOperations {
         if (locked) {
             for (Player player : PlayerVaults.getInstance().getServer().getOnlinePlayers()) {
                 if (player.getOpenInventory() != null) {
-                    InventoryView view = player.getOpenInventory();
-                    if (view.getTopInventory().getHolder() instanceof VaultHolder) {
+                    Object view = player.getOpenInventory();
+                    Inventory top = InventoryViewCompat.getTopInventory(view);
+                    if (top != null && top.getHolder() instanceof VaultHolder) {
                         player.closeInventory();
                         PlayerVaults.getInstance().getTL().locked().title().send(player);
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Stops anything that uses vaults, and tells the sender, if the storage could not be started.
+     *
+     * @param sender The person trying to use a vault.
+     * @return true if vaults can't be used.
+     */
+    public static boolean denyIfUnavailable(CommandSender sender) {
+        if (VaultManager.getInstance().isAvailable()) {
+            return false;
+        }
+        PlayerVaults.getInstance().getTL().vaultsUnavailable().title().send(sender);
+        return true;
+    }
+
+    /**
+     * Tell the sender that a vault can't be used right now, and log why.
+     *
+     * @param sender The person trying to use the vault.
+     * @param vault What they were trying to use, for the log.
+     * @param cause The reason.
+     */
+    public static void reportUnreadable(CommandSender sender, String vault, StorageException cause) {
+        PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Could not read " + vault + ". It has not been opened or modified.", cause);
+        PlayerVaults.getInstance().getTL().vaultsUnavailable().title().send(sender);
     }
 
     /**
@@ -137,7 +166,7 @@ public class VaultOperations {
     }
 
     private static boolean openOwnVaultE(Player player, String arg, boolean free, boolean send) {
-        if (isLocked()) {
+        if (isLocked() || denyIfUnavailable(player)) {
             return false;
         }
         if (player.isSleeping() || player.isDead() || !player.isOnline()) {
@@ -155,17 +184,22 @@ public class VaultOperations {
         }
 
         if (checkPerms(player, number)) {
-            if (free || EconomyOperations.payToOpen(player, number)) {
-                Inventory inv = VaultManager.getInstance().loadOwnVault(player, number, getMaxVaultSize(player));
-                if (inv == null) {
-                    PlayerVaults.debug(String.format("Failed to open null vault %d for %s. This is weird.", number, player.getName()));
-                    return false;
-                }
-
+            Inventory inv;
+            boolean paid;
+            try {
+                // Loaded before paying, so nobody pays for a vault that can't be opened.
+                inv = VaultManager.getInstance().loadOwnVault(player, number, getMaxVaultSize(player));
+                paid = free || EconomyOperations.payToOpen(player, number);
+            } catch (StorageException e) {
+                reportUnreadable(player, "vault " + number + " of " + player.getName(), e);
+                return false;
+            }
+            if (paid) {
                 player.openInventory(inv);
 
                 // Check if the inventory was actually opened
-                if (player.getOpenInventory().getTopInventory() instanceof CraftingInventory || player.getOpenInventory().getTopInventory() == null) {
+                Inventory top = InventoryViewCompat.getTopInventory(player.getOpenInventory());
+                if (top instanceof CraftingInventory || top == null) {
                     PlayerVaults.debug(String.format("Cancelled opening vault %s for %s from an outside source.", arg, player.getName()));
                     return false; // inventory open event was cancelled.
                 }
@@ -216,7 +250,22 @@ public class VaultOperations {
     }
 
     public static boolean openOtherVault(Player player, String vaultOwner, String arg, boolean send) {
-        if (isLocked()) {
+        try {
+            return tryOpenOtherVault(player, vaultOwner, arg, send);
+        } catch (StorageException e) {
+            reportUnreadable(player, "vault " + arg + " of " + vaultOwner, e);
+            return false;
+        }
+    }
+
+    /**
+     * Same as {@link #openOtherVault(Player, String, String, boolean)}, for callers that need to tell apart a
+     * vault that can't be read.
+     *
+     * @throws StorageException if the vault can't be read. Nothing has been opened or told to the player.
+     */
+    public static boolean tryOpenOtherVault(Player player, String vaultOwner, String arg, boolean send) throws StorageException {
+        if (isLocked() || denyIfUnavailable(player)) {
             return false;
         }
 
@@ -252,7 +301,8 @@ public class VaultOperations {
             player.openInventory(inv);
 
             // Check if the inventory was actually opened
-            if (player.getOpenInventory().getTopInventory() instanceof CraftingInventory || player.getOpenInventory().getTopInventory() == null) {
+            Inventory top = InventoryViewCompat.getTopInventory(player.getOpenInventory());
+            if (top instanceof CraftingInventory || top == null) {
                 PlayerVaults.debug(String.format("Cancelled opening vault %s for %s from an outside source.", arg, player.getName()));
                 return false; // inventory open event was cancelled.
             }
@@ -279,7 +329,7 @@ public class VaultOperations {
      * @param arg The vault number to delete.
      */
     public static void deleteOwnVault(Player player, String arg) {
-        if (isLocked()) {
+        if (isLocked() || denyIfUnavailable(player)) {
             return;
         }
         if (isNumber(arg)) {
@@ -294,9 +344,13 @@ public class VaultOperations {
                 PlayerVaults.getInstance().getTL().mustBeNumber().title().send(player);
             }
 
-            if (EconomyOperations.refundOnDelete(player, number)) {
-                VaultManager.getInstance().deleteVault(player, player.getUniqueId().toString(), number);
-                PlayerVaults.getInstance().getTL().deleteVault().title().with("vault", arg).send(player);
+            try {
+                if (EconomyOperations.refundOnDelete(player, number)) {
+                    VaultManager.getInstance().deleteVault(player, player.getUniqueId().toString(), number);
+                    PlayerVaults.getInstance().getTL().deleteVault().title().with("vault", arg).send(player);
+                }
+            } catch (StorageException e) {
+                reportUnreadable(player, "vault " + number + " of " + player.getName(), e);
             }
 
         } else {
@@ -312,7 +366,7 @@ public class VaultOperations {
      * @param arg The vault number to delete.
      */
     public static void deleteOtherVault(CommandSender sender, String holder, String arg) {
-        if (isLocked()) {
+        if (isLocked() || denyIfUnavailable(sender)) {
             return;
         }
         if (sender.hasPermission(Permission.DELETE)) {
@@ -345,13 +399,18 @@ public class VaultOperations {
      * @param holder The user to whom the deleted vault belongs.
      */
     public static void deleteOtherAllVaults(CommandSender sender, String holder) {
-        if (isLocked() || holder == null) {
+        if (isLocked() || holder == null || denyIfUnavailable(sender)) {
             return;
         }
 
         if (sender.hasPermission(Permission.DELETE_ALL)) {
-            VaultManager.getInstance().deleteAllVaults(holder);
-            PlayerVaults.getInstance().getLogger().info(String.format("%s deleted ALL vaults belonging to %s", sender.getName(), holder));
+            try {
+                VaultManager.getInstance().deleteAllVaults(holder);
+                PlayerVaults.getInstance().getLogger().info(String.format("%s deleted ALL vaults belonging to %s", sender.getName(), holder));
+            } catch (StorageException e) {
+                PlayerVaults.getInstance().getLogger().log(Level.SEVERE, "Could not delete the vaults of " + holder + ". They are still there.", e);
+                PlayerVaults.getInstance().getTL().vaultDeleteFailed().title().send(sender);
+            }
         } else {
             PlayerVaults.getInstance().getTL().noPerms().title().send(sender);
         }
@@ -376,7 +435,8 @@ public class VaultOperations {
     public static int countVaults(Player player) {
         UUID uuid = player.getUniqueId();
         PlayerCount count = countCache.get(uuid);
-        if (count != null && count.time().isAfter(Instant.now().plus(secondsToLive, ChronoUnit.SECONDS))) {
+        // Cache hit while the entry is still within its TTL (created in the last `secondsToLive`).
+        if (count != null && count.time().isAfter(Instant.now().minus(secondsToLive, ChronoUnit.SECONDS))) {
             return count.count;
         }
         int vaultCount = 0;

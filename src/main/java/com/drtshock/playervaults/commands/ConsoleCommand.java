@@ -45,6 +45,9 @@ public class ConsoleCommand implements CommandExecutor {
             this.plugin.getTL().locked().title().send(sender);
             return true;
         }
+        if (VaultOperations.denyIfUnavailable(sender)) {
+            return true;
+        }
 
         if (args.length == 0) {
             sender.sendMessage("/" + label + " openforplayer <player> <owner> <vaultid>");
