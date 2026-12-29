@@ -28,6 +28,8 @@ import org.mariadb.jdbc.MariaDbDataSource;
 
 import javax.sql.DataSource;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -42,6 +44,9 @@ import java.util.logging.Logger;
  * Builds the configured {@link VaultStorage} and performs the one-time flatfile → SQL import.
  */
 public final class Storages {
+    /** Its presence in the flatfile folder means that those vaults are old, and must not be imported again. */
+    private static final String IMPORTED = "ALREADY_IMPORTED.txt";
+
     private Storages() {
     }
 
@@ -78,6 +83,8 @@ public final class Storages {
     }
 
     private static VaultStorage flatfile(PlayerVaults plugin) {
+        // From now on these are the vaults in use, so they are what has to be imported if this changes again.
+        new File(plugin.getVaultData(), IMPORTED).delete();
         boolean backups = plugin.isBackupsEnabled();
         File backupsFolder = backups ? plugin.getBackupsFolder() : null;
         return new FlatFileStorage(plugin.getVaultData(), backupsFolder, backups, plugin.getLogger());
@@ -159,11 +166,26 @@ public final class Storages {
      * Non-destructive one-time import of existing flatfile ({@code Vaults/}) files into an empty SQL store.
      * If anything can't be read or stored nothing is imported and the storage doesn't start: once the table
      * has a single vault the import never runs again, so what was left out would be missing for good.
+     * <p>
+     * It doesn't run again if the store is emptied later either, or everyone would get their old vaults back.
+     * That is recorded next to the files, because whatever is in the database goes away with it.
      */
     private static void migrateFromFlatfile(PlayerVaults plugin, SqlVaultStorage sql, Logger log) throws StorageException {
         File dir = plugin.getVaultData();
         File[] files = dir == null ? null : dir.listFiles((d, n) -> n.endsWith(".yml"));
-        if (files == null || files.length == 0 || !sql.isEmpty()) {
+        if (files == null || files.length == 0) {
+            return;
+        }
+        File marker = new File(dir, IMPORTED);
+        if (!sql.isEmpty()) {
+            if (!marker.exists()) {
+                markImported(marker, log);
+            }
+            return;
+        }
+        if (marker.exists()) {
+            log.warning("There are no vaults in the " + sql.name() + " storage. The old ones in '" + dir + "' have not been imported again. "
+                    + "If you do want them back, delete '" + IMPORTED + "' from that folder and restart the server.");
             return;
         }
         log.info("Importing existing flatfile vaults into " + sql.name() + " storage (one-time)...");
@@ -199,5 +221,21 @@ public final class Storages {
             }
         });
         log.info("Imported " + imported[0] + " vaults for " + imported[1] + " players into " + sql.name() + ". Flatfile data kept as backup.");
+        if (imported[0] > 0) {
+            markImported(marker, log);
+        }
+    }
+
+    private static void markImported(File marker, Logger log) {
+        try {
+            Files.writeString(marker.toPath(), """
+                    The vaults in this folder are only an old copy. The ones in use are in the database (h2 or mariadb).
+
+                    While this file is here they will not be imported again, even if the database is emptied.
+                    To import them again: empty the database, delete this file and restart the server.
+                    """);
+        } catch (IOException e) {
+            log.log(Level.WARNING, "Could not create '" + marker + "'. Before emptying the database, take the files out of that folder, or its old vaults will be imported again.", e);
+        }
     }
 }
